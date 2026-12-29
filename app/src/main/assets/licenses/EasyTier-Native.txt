@@ -1,0 +1,19 @@
+EasyTier Android JNI, 2.7.1-ea2d6be5, arm64-v8a
+Copyright EasyTier contributors, GNU LGPL version 3
+See EasyTier-LGPL-3.0.txt and GPL-3.0.txt in this directory.
+
+This application dynamically links the unmodified EasyTier JNI library.
+It was distributed by EasyTierCompose at
+https://github.com/originalFactor/EasyTierCompose/blob/7b63a6066f578a91480378928909cbfff06bd0e4/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so
+Git blob eb8251fbe20628e7ef142bce7e78b480cb242b96
+SHA-256 7f7c3da9ff4f2d43c4494cc4b2a63f4fce7d5bac1db5daf242293addad053a42
+No EasyTierCompose application code is included.
+
+Upstream library sources including build instructions
+https://github.com/EasyTier/EasyTier/tree/ea2d6be50a408c08b204801c766b408cd71ca650/easytier-contrib/easytier-android-jni
+The source distribution includes mesh/upstream/et-native-src.zip.
+You can replace this library in app/src/main/jniLibs/arm64-v8a and rebuild.
+
+Gson 2.10.1, Copyright Google Inc., Apache License 2.0
+https://github.com/google/gson/tree/gson-parent-2.10.1
+https://www.apache.org/licenses/LICENSE-2.0

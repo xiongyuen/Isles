@@ -1,0 +1,13 @@
+Isles Files uses a separate Go program linked with EasyTier Go 2.7.2
+and its embedded EasyTier core. Copyright EasyTier contributors.
+EasyTier Go and EasyTier core are licensed under GNU LGPL version 3.
+This package includes the LGPL and GPL texts and notices for Go, wazero,
+golang.org/x/sys, google.golang.org/protobuf and go-toml/v2 (MIT).
+
+Source and build information
+https://github.com/EasyTier/EasyTier/tree/v2.7.2/easytier-go
+https://github.com/EasyTier/EasyTier/tree/469614084533781d4352668042a31594718f604a
+The corresponding Isles source package contains the bridge in mesh/,
+the upstream source archive and build instructions for replacing the core.
+The executable runs as a private child of the Android app. No part of the
+EasyTier Android GUI or Magisk module is installed.
