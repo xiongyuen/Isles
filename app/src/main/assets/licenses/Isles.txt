@@ -1,0 +1,16 @@
+Isles Files / 双屿文件
+Required Notice: Copyright 2026 xiongyuen and Isles contributors
+
+Original Isles software is available under PolyForm Noncommercial 1.0.0.
+https://polyformproject.org/licenses/noncommercial/1.0.0
+Commercial use outside the license grants requires separate permission.
+
+Third-party code, tools and libraries retain their own licenses. These
+include the Gradle wrapper (Apache-2.0) and the EasyTier libraries (LGPL-3.0).
+See EasyTier.txt, EasyTier-Native.txt, EasyTier-LGPL-3.0.txt and GPL-3.0.txt.
+The noncommercial terms do not restrict rights in those components.
+
+As additional permission for LGPL components, you may modify and replace
+the libraries, recombine or relink the application with modified versions,
+install and run the result, and reverse engineer the combined work to debug
+such modifications as required by LGPL v3 section 4.

@@ -37,6 +37,13 @@ fun Browser(vm: BrowserModel, open: (File) -> Unit) {
         SyncScreen(vm)
         return
     }
+    vm.gallery?.let { photos ->
+        GalleryScreen(photos, vm.meshPreviews, { vm.gallery = null }) { item ->
+            vm.gallery = null
+            if (photos.volume == null) open(item.file) else vm.cacheAndOpen(photos.volume, item)
+        }
+        return
+    }
     val playback = vm.playback
     if (playback != null) {
         VideoScreen(playback, vm.profile(playback.volume)?.login?.serverHost(), { vm.playback = null }) {

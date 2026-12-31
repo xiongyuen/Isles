@@ -48,14 +48,6 @@ fun FilePane(vm: BrowserModel, index: Int, open: (File) -> Unit) {
     val mesh by MeshStore.changes.collectAsState()
     val mappedSmb = volume is SmbVolume && mesh?.takeIf { it.enabled }?.targets
         ?.containsKey(vm.profile(volume)?.login?.serverHost()) == true
-    // Don't start pulling photos from folders the user is just passing through.
-    val previewsReady by produceState(!mappedSmb,dir,mappedSmb,vm.meshPreviews,p.loading) {
-        value = !mappedSmb
-        if (mappedSmb && vm.meshPreviews && !p.loading) {
-            kotlinx.coroutines.delay(450)
-            value = true
-        }
-    }
     val crumbs = remember(dir) { generateSequence(dir) { if (it == top) null else it.parentFile }.toList().reversed() }
     val scroll = rememberScrollState()
     LaunchedEffect(dir, scroll.maxValue) { scroll.scrollTo(scroll.maxValue) }
@@ -136,7 +128,7 @@ fun FilePane(vm: BrowserModel, index: Int, open: (File) -> Unit) {
                         items(p.items, key = { it.file.path }) { item ->
                             FileCell(item, grid, item.file in vm.selected, volume,
                                 volume == null || (vm.active == index && !state.isScrollInProgress && vm.work == null &&
-                                    (!mappedSmb || vm.meshPreviews && previewsReady)),
+                                    (!mappedSmb || vm.meshPreviews && !p.loading)),
                                 if (!p.search.isNullOrBlank()) item.file.parentFile?.relativeTo(dir)?.path?.ifEmpty { "当前目录" } else null, {
                                 vm.activate(index)
                                 when {

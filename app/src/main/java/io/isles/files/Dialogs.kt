@@ -64,7 +64,11 @@ fun BrowserDialogs(vm: BrowserModel) {
             } }, confirmButton = { TextButton(dismiss) { Text("完成") } })
         Dialog.DELETE -> {
             val smb = vm.remote(vm.current.dir) as? SmbVolume
-            val targets = topLevelSelection(vm.selected)
+            val targets = remember { topLevelSelection(vm.selected) }
+            val selected = remember { vm.selectedEntries() }
+            val frozen by produceState<Result<Map<java.io.File,BrowserModel.DeletePlan>>?>(null) {
+                value = runCatching { vm.prepareDelete(targets,selected,smb) }
+            }
             val warning = if (smb == null) "将删除所选项目及文件夹中的全部内容，无法撤销。"
                 else "将从 SMB 服务器永久删除所选原件及文件夹中的全部内容，其他设备也会失去这些文件。此操作无法撤销。"
             val paths = targets.joinToString("\n", limit = 20, truncated = "…") { file ->
@@ -73,9 +77,14 @@ fun BrowserDialogs(vm: BrowserModel) {
             }
             AlertDialog(onDismissRequest = dismiss, title = {
                 Text(if (smb != null) "删除服务器上的 ${targets.size} 项？" else "永久删除 ${targets.size} 项？")
-            }, text = { Text("$warning\n\n$paths", Modifier.verticalScroll(rememberScrollState())) },
+            }, text = { Text("$warning\n\n$paths" + when {
+                frozen == null -> "\n正在核对所选项目…"
+                frozen?.isFailure == true -> "\n项目已变化或无法读取，请刷新后重新选择"
+                else -> ""
+            }, Modifier.verticalScroll(rememberScrollState())) },
                 confirmButton = {
-                    TextButton({ dismiss(); vm.remove() }, enabled = targets.isNotEmpty() && vm.editableSelection()) {
+                    TextButton({ dismiss(); vm.remove(targets,selected,smb,frozen!!.getOrThrow()) },
+                        enabled = frozen?.isSuccess == true && targets.isNotEmpty() && vm.editableSelection()) {
                         Text("永久删除", color = MaterialTheme.colorScheme.error)
                     }
                 }, dismissButton = { TextButton(dismiss) { Text("取消") } })

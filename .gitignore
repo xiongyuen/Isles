@@ -27,3 +27,12 @@ secrets.properties
 *.dmp
 *.toml
 !gradle/libs.versions.toml
+*.so
+*.part
+*.har
+*.pcap
+*.pcapng
+*.ovpn
+*.kdbx
+*.mobileconfig
+mesh/upstream/*.zip

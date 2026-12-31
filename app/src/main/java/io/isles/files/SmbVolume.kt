@@ -215,7 +215,7 @@ class SmbVolume(address: String, user: String, password: String, domain: String 
     // tree after enumeration to release the pipe, leaving disk trees intact.
     @Synchronized private fun shares(refresh: Boolean): List<Entry> {
         check(!closed) { "已断开连接" }
-        val revision = MeshNetwork.revision
+        val revision = MeshNetwork.routeRevision(uri.host)
         if (!refresh && shareRevision == revision) shareList?.let { return it }
         val names = withSession(readOnly = true, listingShares = true) { connected ->
             connected.connectShare("IPC$").use {
@@ -299,6 +299,18 @@ class SmbVolume(address: String, user: String, password: String, domain: String 
     override fun reader(file: File): RemoteReader =
         readerFor(file,withSession(readOnly = true) { openRead(file,it) })
 
+    // The directory already supplied the size. Avoid a stat and a synchronous
+    // close per tile. Positional reads all use this same open handle.
+    internal fun photoReader(file: File): RemoteReader = withSession(readOnly = true) { active ->
+        val remote = disk(file,active).openFile(relativePath(file), setOf(AccessMask.GENERIC_READ), null,
+            SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, setOf(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))
+        object : RemoteReader {
+            override fun readAt(pos: Long, dest: ByteArray, offset: Int, count: Int) =
+                remote.read(dest,pos,offset,count)
+            override fun close() { remote.closeNoWait() }
+        }
+    }
+
     internal fun parallel(length: Long) = length >= 4L * 1024 * 1024 && MeshNetwork.parallelRoute(uri.host) != null
 
     // The same bounded window also works for sequential copies and sync.
@@ -312,8 +324,13 @@ class SmbVolume(address: String, user: String, password: String, domain: String 
         }
     }
 
-    internal fun videoReader(file: File, length: Long, report: (Int) -> Unit): RemoteReader {
+    internal fun videoReader(file: File, length: Long, listed: Entry? = null, report: (Int) -> Unit): RemoteReader {
         val first = withSession(readOnly = true) { openRead(file,it) }
+        if (listed != null && (first.stamp.size != length ||
+            listed.modified > 0 && first.stamp.modified != listed.modified)) {
+            runCatching { first.remote.close() }
+            throw IOException("视频已变化，请刷新目录后重新打开")
+        }
         val primary = readerFor(file,first)
         val route = MeshNetwork.parallelRoute(uri.host)
         if (route == null || length < 4L * 1024 * 1024 || length != first.stamp.size) return primary
@@ -366,7 +383,7 @@ class SmbVolume(address: String, user: String, password: String, domain: String 
                 if (session !== active) throw SocketException("SMB 会话已更换")
                 if (handle.session !== active) {
                     val next = openRead(file,active)
-                    if (next.stamp != originalStamp) {
+                    if (next.stamp != originalStamp || first.index != 0L && next.index != first.index) {
                         runCatching { next.remote.close() }
                         throw IllegalArgumentException("重连时发现远程文件已变化，请重新打开")
                     }
@@ -395,11 +412,38 @@ class SmbVolume(address: String, user: String, password: String, domain: String 
         }
     }
 
-    override fun upload(source: File, dest: File, check: () -> Unit) = withSession { active ->
-        source.inputStream().use { input ->
-            disk(dest, active).openFile(relativePath(dest), setOf(AccessMask.GENERIC_WRITE), null, SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_CREATE, setOf(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)).use { remote ->
-                remote.outputStream.use { pump(input, it, check) }
+    override fun upload(source: File, dest: File, check: () -> Unit) {
+        require(editable(dest))
+        val parent = requireNotNull(dest.parentFile)
+        val part = File(parent, ".isles-upload-${java.util.UUID.randomUUID()}.part")
+        val before = Stamp(source.length(), source.lastModified())
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+        var created = false
+        try {
+            source.inputStream().use { input ->
+                syncSink(part, 0, false).use { out ->
+                    created = true
+                    val buffer = ByteArray(256 * 1024)
+                    var pos = 0L
+                    while (true) {
+                        check()
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        hash.update(buffer, 0, n)
+                        out.write(pos, buffer, n)
+                        pos += n
+                    }
+                    out.flush()
+                }
+            }
+            if (syncStat(part)?.size != before.size || SyncFolder(parent, this).digest(part, before.size, check) != hash.finishHash() ||
+                Stamp(source.length(), source.lastModified()) != before) throw IOException("上传校验失败")
+            check()
+            syncMove(part, dest)
+            created = false
+        } finally {
+            if (created) runCatching {
+                syncStat(part)?.let { deleteOne(Entry(part, false, it.size, it.modified)) }
             }
         }
     }

@@ -156,7 +156,7 @@ fun RecentScreen(vm: BrowserModel, open: (File) -> Unit, host: SnackbarHostState
                                     FileCell(item, false, item in selected, null, true,
                                         dir.relativeTo(vm.root).path.ifEmpty { "内部存储" }, {
                                             if (selecting) toggle(item) else {
-                                                vm.open(item, open)
+                                                vm.open(item, open, recent.orEmpty())
                                                 if (opened) refresh++
                                             }
                                         }, { toggle(item) })

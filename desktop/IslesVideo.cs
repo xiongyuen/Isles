@@ -16,7 +16,17 @@ class IslesVideo : Form {
     readonly ComboBox size = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
     readonly Button select = new Button { Text = "选择视频并生成副本…" };
     readonly Label status = new Label { AutoEllipsis = true };
-    bool busy;
+    bool busy, closeWhenIdle;
+    static volatile bool cancelled;
+
+    void Cancel() {
+        cancelled = true;
+        status.Text = "正在取消，请稍候…";
+        select.Enabled = false;
+    }
+    static void CheckCancelled() {
+        if (cancelled) throw new OperationCanceledException("已取消。已完成的副本仍然保留。");
+    }
     IslesVideo() {
         Text = "双屿文件 · 弱网视频助手";
         Font = new Font("Microsoft YaHei UI", 10);
@@ -35,11 +45,12 @@ class IslesVideo : Form {
         status.SetBounds(24,190,470,60);
         status.Text = "请确保有写入权限和足够的剩余空间。";
         Controls.AddRange(new Control[]{title,note,size,select,status});
-        FormClosing += (s,e) => { if (busy) e.Cancel = true; };
+        FormClosing += (s,e) => { if (busy) { e.Cancel=true; closeWhenIdle=true; Cancel(); } };
         select.Click += async (s,e) => {
+            if (busy) { Cancel(); return; }
             using(var pick = new OpenFileDialog { Multiselect = true, Filter = "视频|*.mp4;*.mov;*.mkv;*.avi;*.webm;*.3gp;*.m4v;*.ts;*.flv;*.mpg;*.mpeg" }) {
                 if (pick.ShowDialog() != DialogResult.OK) return;
-                busy=true; select.Enabled = size.Enabled = false;
+                cancelled=false; busy=true; size.Enabled = false; select.Text = "取消处理";
                 try {
                     int h = new int[]{360,480,720}[size.SelectedIndex];
                     string ffmpeg = Find();
@@ -50,12 +61,13 @@ class IslesVideo : Form {
                     }
                     int i=0, written=0;
                     foreach (string file in pick.FileNames) {
+                        CheckCancelled();
                         status.Text = (++i) + " / " + pick.FileNames.Length + "  正在处理 " + Path.GetFileName(file);
                         if (await Task.Run(() => Encode(ffmpeg,file,h))) written++;
                     }
                     status.Text = "已生成 " + written + " 个副本。已有同名副本或压缩后没有变小的项目已跳过。";
                 } catch(Exception ex) { status.Text = ex.Message; }
-                finally { busy=false; select.Enabled = size.Enabled = true; }
+                finally { busy=false; select.Enabled = size.Enabled = true; select.Text="选择视频并生成副本…"; if (closeWhenIdle) Close(); }
             }
         };
     }
@@ -76,7 +88,20 @@ class IslesVideo : Form {
         var staged = dst + Guid.NewGuid().ToString("N");
         try {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            using (var client = new WebClient()) client.DownloadFile(Package,package);
+            using (var client = new WebClient()) {
+                var timer = Stopwatch.StartNew();
+                var download = client.DownloadFileTaskAsync(new Uri(Package),package);
+                while (!download.IsCompleted) {
+                    if (cancelled || timer.Elapsed >= TimeSpan.FromMinutes(10)) {
+                        client.CancelAsync();
+                        CheckCancelled();
+                        throw new TimeoutException("下载超时，请重试。");
+                    }
+                    System.Threading.Thread.Sleep(250);
+                }
+                download.GetAwaiter().GetResult();
+            }
+            CheckCancelled();
             using (var zip = ZipFile.OpenRead(package))
                 zip.GetEntry("imageio_ffmpeg/binaries/"+Binary).ExtractToFile(staged);
             if (!Valid(staged)) throw new IOException("FFmpeg 校验失败");
@@ -97,10 +122,19 @@ class IslesVideo : Form {
             "k -g 60 -c:a aac -ac 2 -b:a 96k -movflags +faststart -f mp4 \"" + tmp + "\"";
         try {
             using (var process = Process.Start(new ProcessStartInfo(ffmpeg,args){ UseShellExecute=false, CreateNoWindow=true })) {
-                process.WaitForExit();
+                var timer = Stopwatch.StartNew();
+                while (!process.WaitForExit(250)) {
+                    if (!cancelled && timer.Elapsed < TimeSpan.FromHours(6)) continue;
+                    try { process.Kill(); } catch (InvalidOperationException) { }
+                    if (!process.WaitForExit(5000)) throw new IOException("未能停止本次编码，请检查磁盘。");
+                    CheckCancelled();
+                    throw new TimeoutException("单个视频处理超过 6 小时，已取消。");
+                }
+                CheckCancelled();
                 if (process.ExitCode != 0 || !File.Exists(tmp)) throw new IOException("转换失败，请检查视频格式和目录写入权限。");
             }
             if (new FileInfo(tmp).Length >= new FileInfo(file).Length) return false;
+            CheckCancelled();
             File.Move(tmp,dst);
             return true;
         } finally { if (File.Exists(tmp)) File.Delete(tmp); }

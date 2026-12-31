@@ -30,7 +30,8 @@ class SyncFolder(val base: File, val volume: NetworkVolume? = null) {
         else require(volume!!.owns(base) && !(volume is SmbVolume && volume.serverRoot(base))) { "请先进入共享文件夹" }
     }
 
-    fun list(dir: File) = volume?.list(dir) ?: local!!.list(dir)
+    fun list(dir: File, requireSelf: Boolean = false) =
+        if (volume is DavVolume) volume.checkedList(dir, requireSelf) else volume?.list(dir) ?: local!!.list(dir)
     fun absent(file: File, directory: Boolean): Boolean {
         // A partial listing or denied access must never count as a deletion.
         if (volume is DavVolume) return volume.syncAbsent(file, directory)
@@ -143,6 +144,13 @@ class SyncBook(private val dir: File) {
         FileOutputStream(next).use { value.store(it, null); it.fd.sync() }
         Files.move(next.toPath(), final.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
+    fun retire(path: String, state: Properties) {
+        val id = state.getProperty("part") ?: return
+        val upload = state.getProperty("version")?.substringBefore(':')?.toBooleanStrictOrNull() ?: return
+        val records = load("/retired")
+        records.setProperty(id, (if (upload) "S" else "P") + path)
+        save("/retired", records)
+    }
     fun forget(path: String) { Files.deleteIfExists(file(path).toPath()) }
 
     // A task changing direction must observe a pair in its new mode before
@@ -234,6 +242,9 @@ class SyncEngine(
 
     private fun forget(path: String) {
         if (path.endsWith('/')) children(book.load(path)).forEach { forget(path + it) }
+        val state = book.load(path)
+        if (state["swap"] != null) return
+        book.retire(path, state)
         book.forget(path)
     }
 
@@ -246,12 +257,23 @@ class SyncEngine(
         val names = (left.keys + right.keys).sorted()
         val index = prefix.ifEmpty { "/" }
         val previous = book.load(index)
-        val members = names.map { name ->
-            if (left[name]?.folder == true || right[name]?.folder == true) "$name/" else name
-        }.toSet()
-        for (old in children(previous)) {
-            if (old !in members && old.removeSuffix("/") !in left && old.removeSuffix("/") !in right)
-                forget(prefix + old)
+        // Files and directories have different lifetimes even if a name is
+        // reused. Retain both keys temporarily if the two sides disagree.
+        val members = buildSet {
+            for (name in names) {
+                listOfNotNull(left[name], right[name]).forEach { add(if (it.folder) "$name/" else name) }
+            }
+        }
+        for (old in children(previous)) if (old !in members) forget(prefix + old)
+        // Persist the membership before the first byte is written. If the first
+        // run stops mid-file and its source disappears, forget() can retire the
+        // exact old part. Only commit a new generation after a successful scan.
+        val inventory = members.joinToString("\n")
+        if (inventory != previous.getProperty("children") && members.isNotEmpty()) {
+            book.save(index, Properties().apply {
+                putAll(previous)
+                setProperty("children", inventory)
+            })
         }
 
         // Upload maintains the source hierarchy, including previously synced empty folders.
@@ -268,16 +290,26 @@ class SyncEngine(
         for (name in names) {
             check()
             val path = prefix + name
-            val l = left[name]
-            val r = right[name]
+            var l = left[name]
+            var r = right[name]
             if (l?.reparse == true || r?.reparse == true || (l != null && r != null && l.folder != r.folder)) {
                 conflict(path)
                 continue
             }
+            val key = if (l?.folder == true || r?.folder == true) "$path/" else path
+            val state = book.load(key)
+            if (key == path && state["swap"] != null) {
+                val phoneTarget = state.getProperty("version").startsWith("false:")
+                val target = File(if (phoneTarget) a else b, name)
+                if (!recover(path, state, phoneTarget, target)) {
+                    conflict(path)
+                    continue
+                }
+                if (phoneTarget) l = phone.stat(target)?.let { Entry(target, false, it.size, it.modified) }
+                else r = server.stat(target)?.let { Entry(target, false, it.size, it.modified) }
+            }
             val missing = l == null || r == null
             val item = requireNotNull(l ?: r)
-            val key = if (item.folder) "$path/" else path
-            val state = book.load(key)
             val absentFile = File(if (l == null) a else b, name)
             if (missing && canPropagate(l == null) && state["generation"] == generation &&
                 (item.folder || paired(state))) {
@@ -296,14 +328,16 @@ class SyncEngine(
             val rs = r?.stamp()
             if (direction == Direction.ADD) {
                 if (r != null) {
-                    if (state["part"] != null && ls != null && ls.size == r.size && identical(l.file, r.file, ls.size)) {
-                        record(path, ls, r.stamp())
+                    val hash = if (state["part"] != null && ls != null && ls.size == r.size)
+                        identical(l.file, r.file, ls.size) else null
+                    if (hash != null) {
+                        record(path, requireNotNull(ls), r.stamp(), hash, published = false)
                     } else if (!paired(state) && state["seen"] == null) {
                         // A pre-existing name is reserved, even if someone removes it on the server.
                         state.setProperty("seen", ls.toString())
                         book.save(path, state)
                     }
-                    result.skipped++
+                    if (ls != null && ls.size != r.size) conflict(path) else result.skipped++
                     continue
                 }
                 if (paired(state) || state["seen"] != null) {
@@ -325,15 +359,23 @@ class SyncEngine(
                 l == null -> false
                 r == null -> true
                 !lc && !rc -> {
-                    if (state["generation"] != generation || state["part"] != null) record(path, ls!!, rs!!)
+                    if (state["sha256"] == null || state["generation"] != generation || state["part"] != null) {
+                        val hash = if (ls!!.size == rs!!.size) identical(l.file, r.file, ls.size) else null
+                        if (hash == null) {
+                            conflict(path)
+                            continue
+                        }
+                        record(path, ls, rs, hash, published = false)
+                    }
                     result.skipped++
                     continue
                 }
                 lc && !rc && upload -> true
                 !lc && rc && download -> false
                 else -> {
-                    if (ls!!.size >= 0 && ls.size == rs!!.size && identical(l.file, r.file, ls.size)) {
-                        record(path, ls, rs)
+                    val hash = if (ls!!.size >= 0 && ls.size == rs!!.size) identical(l.file, r.file, ls.size) else null
+                    if (hash != null) {
+                        record(path, ls, requireNotNull(rs), hash, published = false)
                         result.skipped++
                     } else conflict(path)
                     continue
@@ -346,47 +388,35 @@ class SyncEngine(
             val expected = if (up) rs else ls
             require(from.size >= 0) { "服务器未提供文件大小：$path" }
             ensurePair()
-            val after = transfer(path, src, from, dst, target, expected, state, up)
-            if (up) record(path, from.stamp(), after) else record(path, after, from.stamp())
+            val (after, hash) = transfer(path, src, from, dst, target, expected, state, up) ?: continue
+            if (up) record(path, from.stamp(), after, hash) else record(path, after, from.stamp(), hash)
             result.copied++
         }
         val next = Properties().apply {
-            setProperty("children", members.joinToString("\n"))
+            setProperty("children", inventory)
             if (complete) setProperty("generation", generation)
         }
         if (previous != next) book.save(index, next)
     }
 
-    private fun record(path: String, a: Stamp, b: Stamp) {
+    private fun record(path: String, a: Stamp, b: Stamp, hash: String, published: Boolean = true) {
         val local = File(phone.base, path)
-        val sample = if (deletes) fingerprint(phone, local, a.size) else null
-        if (sample != null) require(phone.stat(local) == a) { "保存同步记录时手机文件已变化，请重新同步" }
+        require(phone.stat(local) == a) { "保存同步记录时手机文件已变化，请重新同步" }
+        if (!published) book.retire(path, book.load(path))
         book.save(path, Properties().apply {
             setProperty("local", a.toString())
             setProperty("remote", b.toString())
             setProperty("generation", generation)
-            if (sample != null) setProperty("sample", sample)
+            setProperty("sha256", hash)
         })
     }
 
-    // A network server may round mtimes to seconds. Capture from the phone just
-    // once per revision. The remote copy is sampled only when a deletion is pending.
-    private fun fingerprint(folder: SyncFolder, file: File, size: Long): String {
-        require(size >= 0)
-        val digest = MessageDigest.getInstance("SHA-256")
-        val n = if (size <= 96 * 1024) size.toInt() else 32 * 1024
-        if (n > 0) folder.reader(file).use { reader ->
-            val offsets = if (size == n.toLong()) listOf(0L) else listOf(0L, (size - n) / 2, size - n)
-            for (pos in offsets) {
-                reader.fill(pos, buffer, n, check)
-                digest.update(buffer, 0, n)
-            }
-        }
-        return java.util.Base64.getEncoder().encodeToString(digest.digest())
-    }
+    // Only small pre-0.7.2 samples covered the complete file.
+    private fun baseline(state: Properties, size: Long) = state.getProperty("sha256")
+        ?: state.getProperty("sample")?.takeIf { size in 0L..98304L }
 
     private fun unchangedTree(folder: SyncFolder, item: Entry, path: String, onPhone: Boolean, depth: Int,
-                              verified: MutableSet<Entry>): Boolean {
+                              verified: MutableSet<Entry>, hashes: MutableMap<File,String>): Boolean {
         check()
         if (depth >= 96 || item.reparse) return false
         val state = book.load(if (item.folder) "$path/" else path)
@@ -394,12 +424,14 @@ class SyncEngine(
         verified.add(item)
         if (!item.folder) {
             val before = state[if (onPhone) "local" else "remote"]
+            val expected = baseline(state, item.size) ?: return false
+            hashes[item.file] = expected
             return paired(state) && before == item.stamp().toString() && folder.stat(item.file) == item.stamp() &&
-                state["sample"] == fingerprint(folder, item.file, item.size) && folder.stat(item.file) == item.stamp()
+                expected == folder.digest(item.file, item.size, check) && folder.stat(item.file) == item.stamp()
         }
-        return folder.list(item.file).all { child ->
+        return folder.list(item.file, requireSelf = true).all { child ->
             if (!visible(child.name)) false
-            else unchangedTree(folder, child, "$path/${validSegment(child.name)}", onPhone, depth + 1, verified)
+            else unchangedTree(folder, child, "$path/${validSegment(child.name)}", onPhone, depth + 1, verified, hashes)
         }
     }
 
@@ -410,55 +442,62 @@ class SyncEngine(
         val absent = if (onPhone) server else phone
         report(Transfer(path, 0, 0, 0, "核对删除"))
         val verified = mutableSetOf<Entry>()
-        if (!unchangedTree(survivor, item, path, onPhone, 0, verified) || !absent.absent(missing, item.folder)) {
+        val hashes = mutableMapOf<File,String>()
+        if (!unchangedTree(survivor, item, path, onPhone, 0, verified, hashes) || !absent.absent(missing, item.folder)) {
             conflict(path)
             return
         }
         check()
         if (trashPolicy.enabled) {
-            trash.commit(trash.stage(onPhone, item, path, TrashKind.DELETED, verified))
-        } else trash.permanent(onPhone, item, verified)
+            trash.commit(trash.stage(onPhone, item, path, TrashKind.DELETED, verified, expected = hashes))
+        } else trash.permanent(onPhone, item, verified, hashes)
         forget(if (item.folder) "$path/" else path)
         result.archived++
         if (result.archivedPaths.size < 6) result.archivedPaths.add((if (onPhone) "手机" else "服务器") + " · " + path)
     }
 
-    private fun identical(a: File, b: File, size: Long): Boolean {
-        val other = ByteArray(buffer.size)
-        phone.reader(a).use { left ->
-            server.transferReader(b,size).use { right ->
-                var pos = 0L
-                while (pos < size) {
-                    val n = minOf(buffer.size.toLong(), size - pos).toInt()
-                    left.fill(pos, buffer, n, check)
-                    right.fill(pos, other, n, check)
-                    if ((0 until n).any { buffer[it] != other[it] }) return false
-                    pos += n
-                }
-            }
+    private fun identical(a: File, b: File, size: Long): String? {
+        if (size < 0) return null
+        val hash = phone.digest(a, size, check)
+        return hash.takeIf { it == server.digest(b, size, check) }
+    }
+
+    // The journal is durable before the first MOVE. Never infer a deletion from
+    // the brief interval in which the old name is parked and the new one is absent.
+    private fun recover(path: String, state: Properties, onPhone: Boolean, target: File): Boolean {
+        val dst = if (onPhone) phone else server
+        val swap = state.getProperty("swap")
+        val current = dst.stat(target)
+        val receipt = if (swap == "local") null else trash.items().singleOrNull {
+            it.id == swap && it.path == path && it.phone == onPhone && it.kind == TrashKind.VERSION
         }
+        val old = if (swap == "local") File(target.parentFile, ".isles-old-${state.getProperty("part")}-" + target.name.takeLast(48))
+            else receipt?.let { File(File(dst.base, ".isles-trash"), it.storedName) }
+        val previous = old?.let { dst.stat(it) }
+        if (previous != null && dst.digest(old, previous.size, check) != baseline(state, previous.size)) return false
+        if (current == null) {
+            if (previous == null || receipt?.committed == true) return false
+            if (receipt != null) trash.rollback(receipt, target) else dst.move(old, target)
+        } else {
+            val hash = dst.digest(target, current.size, check)
+            if (hash == state["publish"]) {
+                if (receipt != null && previous != null) trash.commit(receipt)
+                else if (previous != null) dst.eraseOne(Entry(old, false, previous.size, previous.modified))
+                val source = state.getProperty("version").split(':')
+                state[if (onPhone) "remote" else "local"] = "${source[1]}:${source[2]}"
+                state[if (onPhone) "local" else "remote"] = current.toString()
+                state["sha256"] = hash
+                listOf("part", "version", "whole", "confirmed").forEach { state.remove(it) }
+            } else if (previous != null || hash != baseline(state, current.size)) return false
+        }
+        state.remove("swap")
+        state.remove("publish")
+        book.save(path, state)
         return true
     }
 
-    private fun matchesTail(src: SyncFolder, file: File, dst: SyncFolder, part: File, end: Long): Boolean {
-        if (end == 0L) return true
-        val n = minOf(end, 32768L).toInt()
-        val a = ByteArray(n)
-        val b = ByteArray(n)
-        val positions = if (end > 2L * buffer.size) listOf(0L, end / 2, end - n) else listOf(end - n)
-        return src.reader(file).use { left ->
-            dst.reader(part).use { right ->
-                positions.all { pos ->
-                    left.fill(pos, a, n, check)
-                    right.fill(pos, b, n, check)
-                    a.contentEquals(b)
-                }
-            }
-        }
-    }
-
     private fun transfer(path: String, src: SyncFolder, input: Entry, dst: SyncFolder, target: File,
-                         expected: Stamp?, state: Properties, up: Boolean): Stamp {
+                         expected: Stamp?, state: Properties, up: Boolean): Pair<Stamp, String>? {
         val source = input.file
         val size = input.size
         val version = "$up:${input.stamp()}:$expected"
@@ -466,6 +505,7 @@ class SyncEngine(
         val dav = dst.volume as? DavVolume
         var id = state.getProperty("part")?.takeIf { state.getProperty("version") == version }
         if (id == null) {
+            book.retire(path, state)
             id = UUID.randomUUID().toString()
             state.setProperty("version", version)
             state.setProperty("part", id)
@@ -478,7 +518,14 @@ class SyncEngine(
         val smb = dst.volume as? SmbVolume
         val physical = part?.size ?: 0L
         var start = if (smb != null) confirmedPrefix(state,physical) else physical
-        if (physical !in 0..size || start !in 0..physical || (start > 0 && !matchesTail(src, source, dst, temp, start))) {
+        val downloaded = if (up) null else MessageDigest.getInstance("SHA-256")
+        val davSource = src.volume as? DavVolume
+        val sourceVersion = DavVersion(size)
+        if (start > 0) report(Transfer(path, 0, size, start, "校验断点"))
+        if (physical !in 0..size || start !in 0..physical ||
+            start > 0 && src.digest(source, start, check, davVersion = sourceVersion) != dst.digest(temp, start, check, downloaded)) {
+            downloaded?.reset()
+            book.retire(path, state)
             // Never splice bytes from a different revision, even if timestamps were preserved.
             id = UUID.randomUUID().toString()
             state.setProperty("part", id)
@@ -497,6 +544,7 @@ class SyncEngine(
         val whole = dav != null && (size <= buffer.size || state["whole"] == "yes")
         if (whole && (start < size || part == null)) {
             if (part != null) {
+                book.retire(path, state)
                 id = UUID.randomUUID().toString()
                 state.setProperty("part", id)
                 book.save(path, state)
@@ -518,7 +566,8 @@ class SyncEngine(
                 book.save(path,state)
             }
             if (track) checkpoint(start)
-            src.transferReader(source,size,start).use { reader ->
+            val inputReader = davSource?.versionedReader(source, sourceVersion) ?: src.transferReader(source,size,start)
+            inputReader.use { reader ->
                 val output = if (track) requireNotNull(smb).stagedSink(temp,part?.size ?: 0L,part != null,size)
                     else dst.sink(temp, start, part != null)
                 output.use { sink ->
@@ -528,6 +577,7 @@ class SyncEngine(
                         val n = minOf(buffer.size.toLong(), size - pos).toInt()
                         reader.fill(pos, buffer, n, check)
                         check()
+                        downloaded?.update(buffer, 0, n)
                         sink.write(pos, buffer, n)
                         pos += n
                         result.written += n
@@ -543,22 +593,36 @@ class SyncEngine(
             }
         } else result.resumed += size
         check()
-        require(dst.stat(temp)?.size == size && matchesTail(src, source, dst, temp, size)) { "传输校验未通过：$path" }
+        report(Transfer(path, size, size, start, "校验完整文件"))
+        val hash = downloaded?.finishHash() ?: src.digest(source, size, check)
+        require(dst.stat(temp)?.size == size && dst.digest(temp, size, check) == hash) { "传输校验未通过：$path" }
         require(src.stat(source) == input.stamp()) { "源文件已变化，下次重新比对：$path" }
         require(dst.stat(target) == expected) { "目标在传输时被修改，已保留：$path" }
         check()
         val old = File(parent, ".isles-old-$id-" + target.name.takeLast(48))
         val original = expected?.let { Entry(target, false, it.size, it.modified) }
-        val receipt = if (original != null && trashPolicy.enabled)
-            trash.stage(!up, original, path, TrashKind.VERSION) else null
-        if (original != null && receipt == null) dst.move(target, old)
+        var receipt: TrashItem? = null
+        if (original != null) {
+            val oldHash = dst.digest(target, original.size, check)
+            if (baseline(state, original.size) != oldHash) {
+                conflict(path)
+                return null
+            }
+            val swap = if (trashPolicy.enabled) UUID.randomUUID().toString() else "local"
+            state.setProperty("swap", swap)
+            state.setProperty("publish", hash)
+            book.save(path, state)
+            if (trashPolicy.enabled) receipt = trash.stage(!up, original, path, TrashKind.VERSION, id = swap,
+                expected = mapOf(target to oldHash))
+            else dst.move(target, old)
+        }
         try {
             dst.move(temp, target)
             val after = requireNotNull(dst.stat(target)) { "无法核对完成文件：$path" }
             require(after.size == size) { "完成文件长度不符：$path" }
             if (receipt != null) trash.commit(receipt)
             else if (original != null) dst.eraseOne(original.copy(file = old))
-            return after
+            return after to hash
         } catch (e: Exception) {
             if (original != null) runCatching {
                 if (receipt != null) trash.rollback(receipt, target)

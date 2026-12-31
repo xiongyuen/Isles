@@ -1,0 +1,47 @@
+name: 速度与连接反馈
+description: 反馈打开目录慢、缩略图延迟、视频缓冲、传输慢或经常掉线
+title: "[性能] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        只需提供现象和读数，请勿粘贴 EasyTier 配置、节点入口、共享地址或未打码截图。
+  - type: input
+    id: environment
+    attributes:
+      label: 应用版本和环境
+      placeholder: 0.7.3，Android 15，Wi-Fi，SMB，Windows 11
+    validations:
+      required: true
+  - type: dropdown
+    id: route
+    attributes:
+      label: 访问方式
+      options:
+        - 本机
+        - 局域网
+        - 内置轻量模式
+        - 高性能模式
+        - 外部 EasyTier 或其他系统 VPN
+        - 不确定
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 哪一步变慢或中断了？
+      description: 可写出文件数量、大致大小、耗时、读写速度以及是否容易复现。比较速度时请尽量使用同一个测试文件。
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 可选的连接信息
+      description: 可填写直连或中继、延迟、KCP 状态、SMB 通道数、播放缓冲秒数，以及切换网络前后的变化。
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 发布前检查
+      options:
+        - label: 已检查文字和附件，移除了账号、密钥、地址、设备名、真实路径和其他私人资料。
+          required: true

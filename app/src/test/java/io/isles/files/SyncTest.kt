@@ -373,11 +373,12 @@ class SyncTest {
             http.enqueue(MockResponse().setHeader("Content-Length",4))
             http.enqueue(MockResponse().setBody("copy"))
             http.enqueue(MockResponse().setHeader("Content-Length",4))
+            http.enqueue(MockResponse().setBody("copy"))
             http.enqueue(MockResponse().setResponseCode(207).setBody(xml))
             http.enqueue(MockResponse().setResponseCode(201))
             http.enqueue(MockResponse().setResponseCode(201))
             assertEquals(1, run().archived)
-            val move = List(9) { http.takeRequest() }.last()
+            val move = List(10) { http.takeRequest() }.last()
             assertEquals("MOVE",move.method)
             assertEquals("F",move.getHeader("Overwrite"))
             assertTrue(move.getHeader("Destination")!!.contains("/.isles-trash/"))
@@ -396,9 +397,8 @@ class SyncTest {
             http.enqueue(MockResponse().setResponseCode(207).setBody(body))
             range(0, meg)
             http.enqueue(MockResponse().setResponseCode(207).setBody(body))
-            range(meg-32768,32768)
+            range(0,meg)
             range(meg,37)
-            range(bytes.size-32768,32768)
             http.enqueue(MockResponse().setHeader("Content-Length",bytes.size))
             fun pass(stop: Boolean) = DavVolume(http.url("/").toString(),"","").use { v ->
                 SyncEngine(SyncFolder(a),SyncFolder(v.root,v),Direction.DOWN,SyncBook(log),
@@ -407,7 +407,7 @@ class SyncTest {
             assertThrows(IOException::class.java) { pass(true) }
             assertEquals(37L,pass(false).written)
             assertArrayEquals(bytes, File(a,"pic.jpg").readBytes())
-            assertEquals("bytes=$meg-${meg+36}",List(7){ http.takeRequest() }[4].getHeader("Range"))
+            assertEquals("bytes=$meg-${meg+36}",List(6){ http.takeRequest() }[4].getHeader("Range"))
         }
     }
 

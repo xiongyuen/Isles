@@ -18,7 +18,7 @@ internal data class CopyProgress(val step: CopyStep, val file: String, val done:
 internal class SmbOperations(private val local: LocalFiles, private val check: () -> Unit) {
     // Snapshot before changing anything. Never traverse a directory that appeared
     // during a copy, and never recursively delete a newly added child.
-    private fun snapshot(item: Entry, smb: SmbVolume?): List<Entry> {
+    internal fun snapshot(item: Entry, smb: SmbVolume?): List<Entry> {
         val entries = mutableListOf<Entry>()
         fun visit(entry: Entry, depth: Int) {
             check()
@@ -29,7 +29,7 @@ internal class SmbOperations(private val local: LocalFiles, private val check: (
             entries.add(entry)
             if (entry.folder) {
                 val children = smb?.list(entry.file) ?: local.list(entry.file)
-                for (child in children) {
+                for (child in children.sortedBy { it.name }) {
                     require(child.file.parentFile == entry.file)
                     visit(child, depth + 1)
                 }
@@ -58,9 +58,10 @@ internal class SmbOperations(private val local: LocalFiles, private val check: (
         }
     }
 
-    fun delete(smb: SmbVolume, item: Entry) {
+    fun delete(smb: SmbVolume, item: Entry, confirmed: List<Entry>? = null) {
         require(smb.editable(item.file)) { "不能删除共享入口" }
         val entries = if (item.folder) snapshot(item, smb) else listOf(item)
+        require(confirmed == null || confirmed == entries) { "确认后内容已变化，未删除" }
         erase(entries, smb)
     }
 
@@ -89,6 +90,9 @@ internal class SmbOperations(private val local: LocalFiles, private val check: (
         val staging = destination?.child(dir, partName) ?: local.newTarget(dir, partName)
         val created = mutableListOf<Pair<File, Boolean>>()
         var copiedFile: Entry? = null
+        // Cross-volume moves must recheck the source bytes after the copy. On
+        // some servers independent updates can have the same timestamp and size.
+        val copied = mutableMapOf<File, Pair<Stamp,String>>()
         val buffer by lazy { ByteArray(512 * 1024) }
         fun meter(entry: Entry, step: CopyStep): (Long) -> Unit {
             val start = System.nanoTime()
@@ -158,6 +162,7 @@ internal class SmbOperations(private val local: LocalFiles, private val check: (
                     require(after != null && after.size == entry.size &&
                         (sent == null || sent.contentEquals(transfer(dst, dest, entry, null)))) { "副本校验失败，保留源文件" }
                     require(src.stat(file) == original) { "传输时源文件已变化" }
+                    if (move) copied[file] = after to java.util.Base64.getEncoder().encodeToString(requireNotNull(sent))
                     if (withinShare && entry == item) copiedFile = entry.copy(file = target, modified = after.modified)
                 }
             }
@@ -180,7 +185,16 @@ internal class SmbOperations(private val local: LocalFiles, private val check: (
         }
         copiedFile?.let(published)
         if (move) {
-            try { erase(entries, source) }
+            try {
+                require(snapshot(item, source) == entries) { "移动期间源目录已变化" }
+                for ((file, proof) in copied) {
+                    check()
+                    val dest = if (file == item.file) target else File(target, file.relativeTo(item.file).path)
+                    require(dst.stat(dest) == proof.first &&
+                        src.digest(file, proof.first.size, check) == proof.second) { "移动期间文件内容已变化" }
+                }
+                erase(entries, source)
+            }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { throw IOException("目标已完整保存，源项目未全部移除（${e.message}）", e) }
         }

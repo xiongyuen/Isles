@@ -72,6 +72,21 @@ class MeshDelayTest {
                     assertArrayEquals(data,out)
                     println("EasyTier 100 ms, $name, ${out.size} bytes: ${ms}ms")
                 }
+                // Use the same peer and content for both photo windows. This test
+                // includes SMB open and read round trips, without Android decoding.
+                val photoLength = 3 * 1024 * 1024
+                for (pipeline in listOf(false,true)) {
+                    val out = ByteArrayOutputStream()
+                    val start = System.nanoTime()
+                    smb.photoReader(item.file).use { input ->
+                        kotlinx.coroutines.runBlocking {
+                            readPhoto(input, photoLength.toLong(), pipeline, out, { false }, fullImage = pipeline)
+                        }
+                    }
+                    val ms = (System.nanoTime()-start) / 1000000
+                    assertArrayEquals(data.copyOf(photoLength), out.toByteArray())
+                    println("EasyTier 100 ms, SMB photo 3 MiB, parallel=$pipeline, ${ms}ms")
+                }
                 measure("single") { out ->
                     SmbVideo(item.size,{ smb.reader(item.file) }).use { movie ->
                         movie.range(0).use { input ->

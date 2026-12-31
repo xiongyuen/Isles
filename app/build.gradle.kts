@@ -11,8 +11,8 @@ android {
         applicationId = "io.isles.files"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "0.7.1"
+        versionCode = 25
+        versionName = "0.7.3"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -43,6 +43,7 @@ dependencies {
     }
     implementation("com.google.guava:guava:33.4.0-android")
     implementation("org.slf4j:slf4j-nop:2.0.16")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("io.coil-kt:coil-video:2.7.0")
     implementation("androidx.media3:media3-exoplayer:1.5.1")

@@ -65,18 +65,19 @@ class StreamCursor(reader: RemoteReader, private val length: Long, start: Long, 
 // Count payload returned by the file protocol, including speculative reads.
 // Decoder consumption and the player's paused load intervals are separate.
 internal class VideoInput(private val volume: NetworkVolume, private val item: Entry) : Closeable {
+    private val davVersion = DavVersion(item.size)
     private val received = AtomicLong()
     val totalBytes get() = received.get()
     val length = item.size
     @Volatile var channels = 1
         private set
     private val smb = if (volume is SmbVolume && length > 0)
-        SmbVideo(length,{ volume.videoReader(item.file,length) { channels = it } }) { received.addAndGet(it.toLong()) } else null
+        SmbVideo(length,{ volume.videoReader(item.file,length,item) { channels = it } }) { received.addAndGet(it.toLong()) } else null
     val buffered get() = smb != null
 
     fun range(start: Long, limit: Long): RemoteReader {
         smb?.let { return it.range(start,limit) }
-        val source = volume.reader(item.file)
+        val source = if (volume is DavVolume) volume.versionedReader(item.file, davVersion) else volume.reader(item.file)
         return object : RemoteReader by source {
             override fun readAt(pos: Long, dest: ByteArray, offset: Int, count: Int): Int =
                 source.readAt(pos,dest,offset,count).also { if (it > 0) received.addAndGet(it.toLong()) }

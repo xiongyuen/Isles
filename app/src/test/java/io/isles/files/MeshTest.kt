@@ -26,6 +26,30 @@ class MeshTest {
     private val vpn = MeshVpn(41,setOf(phoneIp),setOf(VpnRoute("10.123.44.0",24)))
     private val originalConfig = MeshConfig("isles-test","test-only","localhost:11010",phoneIp,"$lan=$pcIp")
 
+    @Test fun linkingAnotherDevicePreservesAnExistingTransferButInvalidatesNewMappings() {
+        val pending = "192.168.64.55"
+        val cfg = MeshConfig("n","s","localhost:11010",phoneIp,"$lan=$pcIp")
+        try {
+            MeshNetwork.install(cfg,null)
+            val parallel = MeshNetwork.parallelRoute(lan)
+            val watching = MeshNetwork.watchRoute(lan)
+            val unmapped = MeshNetwork.watchRoute(pending)
+            val local = MeshNetwork.watchRoute("192.168.64.75")
+            val extra = MeshConfig(cfg.name,cfg.secret,cfg.peers,cfg.local,
+                cfg.devices+"\n$pending=10.123.44.2",policy=cfg.policy)
+            MeshNetwork.install(extra,null)
+            assertNotNull(parallel)
+            assertEquals(parallel,MeshNetwork.parallelRoute(lan))
+            assertTrue(watching())
+            assertFalse(unmapped())
+            MeshNetwork.install(null,null)
+            assertFalse(watching())
+            assertTrue(local())
+            MeshNetwork.install(null,null,unavailable=true)
+            assertFalse(local())
+        } finally { MeshNetwork.install(null,null) }
+    }
+
     @Test fun pastedProfileKeepsLabelsAndOffsetsButHidesValuesAndUnknownSecrets() {
         val raw = "[network_identity]\r\nnetwork_name = 'demo'\nnetwork_secret = 'hidden' # comment\n" +
             "[[peer]]\nuri = 'tcp://localhost:100'\nlocal_private_key = 'private'\nunknown_secret = 'unknown'"

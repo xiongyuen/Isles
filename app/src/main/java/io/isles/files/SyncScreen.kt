@@ -167,7 +167,8 @@ fun SyncScreen(vm: BrowserModel) {
                             Button({
                                 val active = plan.copy(paused = false)
                                 if (plan.paused) { store.save(active); SyncSchedule.configure(context, active); tasks = store.plans() }
-                                store.update(plan.id,"已排队，正在核对断点…")
+                                if (!plan.paused && SyncSchedule.running == plan.id) return@Button
+                                store.update(plan.id,"已请求手动同步，等待核对断点…")
                                 notifyPermission()
                                 SyncSchedule.enqueue(context,active,manual = true)
                                 tick++

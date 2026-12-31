@@ -73,30 +73,35 @@ abstract class NetworkVolume(val protocol: Protocol) : Closeable {
     }
 
     fun download(file: File, local: LocalFiles, dest: File, check: () -> Unit) {
-        val made = ArrayList<File>()
-        fun visit(item: Entry, dir: File, depth: Int) {
-            check()
-            require(depth < 96) { "目录层级过深" }
-            val target = local.newTarget(dir, validSegment(item.name))
-            if (item.folder) {
-                Files.createDirectory(target.toPath())
-                made.add(target)
-                for (child in list(item.file)) visit(child, target, depth + 1)
-            } else {
-                Files.newOutputStream(target.toPath(), CREATE_NEW, WRITE).use { out ->
-                    made.add(target)
-                    read(item.file, out, check)
+        val item = list(requireNotNull(file.parentFile)).singleOrNull { it.file == file }
+            ?: throw IOException("服务器上找不到该项目")
+        download(item, local, dest, check)
+    }
+
+    internal fun download(item: Entry, local: LocalFiles, dest: File, check: () -> Unit) {
+        require(owns(item.file) && item.file != root)
+        val final = local.newTarget(dest, validSegment(item.name))
+        local.publishCopy(final, check) { staging, made ->
+            fun visit(entry: Entry, target: File, depth: Int) {
+                check()
+                require(!entry.reparse && depth < 96) { "不能复制链接或层级过深的目录" }
+                if (entry.folder) {
+                    Files.createDirectory(target.toPath())
+                    made(target)
+                    val contents = if (this is DavVolume) checkedList(entry.file, requireSelf = true) else list(entry.file)
+                    for (child in contents) {
+                        require(child.file.parentFile == entry.file)
+                        visit(child, local.newTarget(target, validSegment(child.name)), depth + 1)
+                    }
+                } else {
+                    Files.newOutputStream(target.toPath(), CREATE_NEW, WRITE).use { out ->
+                        made(target)
+                        read(entry.file, out, check)
+                    }
+                    if (entry.size >= 0 && target.length() != entry.size) throw IOException("文件大小发生变化，请重试")
                 }
-                if (item.size >= 0 && target.length() != item.size) throw IOException("文件大小发生变化，请重试")
             }
-        }
-        try {
-            val item = list(requireNotNull(file.parentFile)).firstOrNull { it.file == file }
-                ?: throw IOException("服务器上找不到该项目")
-            visit(item, dest, 0)
-        } catch (failure: Exception) {
-            made.asReversed().forEach { runCatching { Files.deleteIfExists(it.toPath()) } }
-            throw failure
+            visit(item, staging, 0)
         }
     }
 

@@ -135,6 +135,26 @@ internal object MeshNetwork {
     @Volatile var revision = 0L
         private set
 
+    // A new peer can be linked while other transfers are active. Invalidate
+    // only the routes whose sockets have to be closed. Remember removals too.
+    private val changedAt = mutableMapOf<String, Long>()
+    private var allChangedAt = 0L
+    @Synchronized fun routeRevision(host: String?): Long =
+        if (host == null) revision else changedAt[host] ?: allChangedAt
+
+    fun watchRoute(host: String?): () -> Boolean {
+        val initial = routeRevision(host)
+        return { routeRevision(host) == initial }
+    }
+
+    private fun routesChanged(hosts: Set<String>, all: Boolean = false) {
+        revision++
+        if (all || changedAt.size + hosts.size > 4096) {
+            changedAt.clear()
+            allChangedAt = revision
+        } else hosts.forEach { changedAt[it] = revision }
+    }
+
     @Synchronized fun install(settings: MeshConfig?, executable: File?, unavailable: Boolean = false) {
         val old = config
         // Quick linking only adds routes to the current node. Keep its negotiated
@@ -148,7 +168,7 @@ internal object MeshNetwork {
         val before = old?.targets.orEmpty().keys
         val after = settings?.targets.orEmpty().keys
         val affected = if (extending) after - before else before + after
-        revision++
+        routesChanged(affected, all = blocked != unavailable)
         blocked = unavailable
         config = settings
         binary = executable
@@ -179,7 +199,7 @@ internal object MeshNetwork {
                 else -> cfg.targets.filterValues { before?.covers(it) != next?.covers(it) }.keys
             }
             if (switch || changed.isNotEmpty()) {
-                revision++
+                routesChanged(changed)
                 live.entries.filter { it.value in changed }.map { it.key }.forEach { runCatching { it.close() } }
                 if (switch) stopWorker()
             }
@@ -239,14 +259,14 @@ internal object MeshNetwork {
         val settings = config ?: return null
         if (blocked || !settings.embedded) return null
         val target = settings.destination(host) ?: return null
-        return revision.takeIf { settings.vpnProblem(activeVpn.value,target) == null }
+        return routeRevision(host).takeIf { settings.vpnProblem(activeVpn.value,target) == null }
     }
 
     @Synchronized fun parallelRoute(host: String): Long? {
         val cfg = config ?: return null
         if (blocked || !cfg.enabled) return null
         val target = cfg.destination(host) ?: return null
-        return revision.takeIf { cfg.vpnProblem(activeVpn.value,target) == null }
+        return routeRevision(host).takeIf { cfg.vpnProblem(activeVpn.value,target) == null }
     }
 
     private fun awaitNative(host: String) {

@@ -81,6 +81,7 @@ fun TrashScreen(initial: SyncPlan, back: () -> Unit) {
     var plan by remember { mutableStateOf(initial) }
     var entries by remember { mutableStateOf(emptyList<TrashItem>()) }
     var inspection by remember { mutableStateOf<TrashCheck?>(null) }
+    var retired by remember { mutableStateOf(emptyList<SyncTrash.Retired>()) }
     var reviewing by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
@@ -138,6 +139,17 @@ fun TrashScreen(initial: SyncPlan, back: () -> Unit) {
         })
         return
     }
+    if (retired.isNotEmpty() && !busy) {
+        AlertDialog(onDismissRequest = { retired = emptyList() },
+            title = { Text("清理已废弃的断点？") },
+            text = { Text("本任务共 ${retired.size} 项，${bytes(retired.sumOf { it.stamp.size })}。将永久删除这些临时文件，保留仍可续传的断点。") },
+            confirmButton = { TextButton({
+                val selection = retired
+                retired = emptyList()
+                runTask(false) { summary(it.purgeRetired(selection)) }
+            }) { Text("永久清理") } },
+            dismissButton = { TextButton({ retired = emptyList() }) { Text("取消") } })
+    }
     BackHandler { back() }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -160,6 +172,13 @@ fun TrashScreen(initial: SyncPlan, back: () -> Unit) {
                         LinearProgressIndicator({ (usage.toFloat()/policy.limit).coerceIn(0f,1f) }, Modifier.fillMaxWidth())
                         Text(if (policy.enabled) "删除副本 ${policy.deletedDays} 天 · 历史版本 ${policy.versionDays} 天"
                             else "已关闭，新删除和覆盖不再保留副本", style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton({
+                            runTask(false) { trash ->
+                                val found = trash.retired()
+                                scope.launch { retired = found }
+                                if (found.isEmpty()) "未发现本任务登记的废弃断点" else "已核对废弃断点"
+                            }
+                        }, enabled = !busy) { Text("检查废弃断点") }
                         Text("手机与服务器合计。超限先清最早的副本，暂停任务时暂停自动清理。",
                             style = MaterialTheme.typography.bodySmall)
                     }

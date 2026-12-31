@@ -11,7 +11,9 @@ No EasyTierCompose application code is included.
 
 Upstream library sources including build instructions
 https://github.com/EasyTier/EasyTier/tree/ea2d6be50a408c08b204801c766b408cd71ca650/easytier-contrib/easytier-android-jni
-The source distribution includes mesh/upstream/et-native-src.zip.
+The separate full source bundle includes mesh/upstream/et-native-src.zip.
+For a source-only checkout the archive is also available at
+https://codeload.github.com/EasyTier/EasyTier/zip/ea2d6be50a408c08b204801c766b408cd71ca650
 You can replace this library in app/src/main/jniLibs/arm64-v8a and rebuild.
 
 Gson 2.10.1, Copyright Google Inc., Apache License 2.0

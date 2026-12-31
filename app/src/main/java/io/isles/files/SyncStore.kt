@@ -101,7 +101,7 @@ class SyncStore(private val context: Context) {
         require(plans().none { it.server == title && it.local == local.path && it.remote == relative }) { "这对文件夹已有任务" }
         return SyncPlan(id,name,local.path,relative,title,SyncKeys.seal(login,id),mode,timing,minutes,wifi,charging)
     }
-    fun connect(plan: SyncPlan) = SyncKeys.open(plan.secret, plan.id).connect()
+    fun login(plan: SyncPlan) = SyncKeys.open(plan.secret, plan.id)
     fun book(id: String) = SyncBook(File(context.filesDir, "sync-v1/$id"))
     // Multiple tasks may share a phone directory, or reach the same remote
     // directory via different protocols and aliases. Include paused tasks too.

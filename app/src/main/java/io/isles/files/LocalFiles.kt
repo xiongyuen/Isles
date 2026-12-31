@@ -43,6 +43,10 @@ class LocalFiles(rootDir: File) {
 
     fun verify(file: File) { checked(file) }
 
+    internal fun verifySelection(entry: Entry) {
+        require(!entry.reparse && mark(entry.file).item == entry) { "原项目已变化，请刷新后重新选择" }
+    }
+
     fun verifyRecent(entry: Entry): File {
         val file = checked(entry.file)
         require(!entry.folder && Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) &&
@@ -88,23 +92,50 @@ class LocalFiles(rootDir: File) {
         return to
     }
 
-    // Only remove paths created by this copy. Never recursively purge a destination on error.
-    private fun copy(from: File, to: File, checkpoint: () -> Unit) {
-        val created = ArrayList<File>()
-        val buffer = ByteArray(128 * 1024)
-        fun visit(src: File, dst: File) {
+    // Keep the public name absent until the whole operation succeeds. Cancellation
+    // may only remove our own staging tree, never a new file at the final path.
+    internal fun publishCopy(to: File, checkpoint: () -> Unit,
+                             write: (File, (File) -> Unit) -> Unit) {
+        val parent = requireNotNull(to.parentFile)
+        val staging = newTarget(parent, ".isles-copy-${java.util.UUID.randomUUID()}.part")
+        val created = mutableListOf<Mark>()
+        try {
+            write(staging) { file ->
+                require(file.toPath().startsWith(staging.toPath()))
+                created.add(mark(file))
+            }
             checkpoint()
-            checked(src)
-            if (src.isDirectory) {
+            require(created.isNotEmpty() && created.first().item.file == staging)
+            for ((item, key) in created) {
+                val current = mark(item.file)
+                require(current.key == key && current.item.folder == item.folder) { "临时项目已被替换" }
+            }
+            Files.move(staging.toPath(), newTarget(parent, to.name).toPath())
+        } catch (failure: Exception) {
+            for ((item, key) in created.asReversed()) runCatching {
+                val current = mark(item.file)
+                if (current.key == key && current.item.folder == item.folder)
+                    Files.delete(item.file.toPath())
+            }
+            throw failure
+        }
+    }
+
+    private fun copy(from: File, to: File, checkpoint: () -> Unit) = publishCopy(to, checkpoint) { staging, created ->
+        val buffer = ByteArray(128 * 1024)
+        fun visit(src: File, dst: File, depth: Int) {
+            checkpoint()
+            require(depth < 128) { "目录层级过深" }
+            val original = mark(src)
+            if (original.item.folder) {
                 val children = src.listFiles() ?: throw IOException("无法读取「${src.name}」")
                 Files.createDirectory(dst.toPath())
-                created.add(dst)
-                for (child in children) visit(child, File(dst, child.name))
+                created(dst)
+                for (child in children) visit(child, File(dst, child.name), depth+1)
             } else {
-                if (!src.isFile) throw IOException("无法读取「${src.name}」")
                 src.inputStream().use { input ->
                     Files.newOutputStream(dst.toPath(), CREATE_NEW, WRITE).use { output ->
-                        created.add(dst)
+                        created(dst)
                         while (true) {
                             checkpoint()
                             val n = input.read(buffer)
@@ -113,20 +144,39 @@ class LocalFiles(rootDir: File) {
                         }
                     }
                 }
+                require(dst.length() == original.item.size) { "源文件长度已变化" }
             }
+            require(original == mark(src)) { "复制期间原项目已变化，请重试" }
         }
-        try { visit(from, to) } catch (failure: Exception) {
-            created.asReversed().forEach { runCatching { Files.deleteIfExists(it.toPath()) } }
-            throw failure
-        }
+        visit(from, staging, 0)
     }
 
-    fun delete(file: File) {
-        val item = checked(file)
-        if (item.isDirectory) {
-            val children = item.listFiles() ?: throw IOException("无法读取「${item.name}」")
-            children.forEach(::delete)
-        }
-        Files.delete(item.toPath())
+    internal data class Mark(val item: Entry, val key: Any?)
+    private fun mark(file: File): Mark {
+        val f = checked(file)
+        val a = Files.readAttributes(f.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        require(a.isDirectory || a.isRegularFile)
+        return Mark(Entry(f,a.isDirectory,if (a.isDirectory) 0 else a.size(),a.lastModifiedTime().toMillis()),a.fileKey())
     }
+    internal fun snapshot(entry: Entry): List<Mark> {
+        val result = ArrayList<Mark>()
+        fun visit(item: Entry, depth: Int) {
+            require(depth < 128) { "目录太深，未删除" }
+            val current = mark(item.file)
+            require(current.item == item) { "所选项目已变化，请重新选择" }
+            result.add(current)
+            if (item.folder) list(item.file).sortedBy { it.name }.forEach { visit(it,depth+1) }
+        }
+        visit(entry,0)
+        return result
+    }
+    internal fun deleteSnapshot(plan: List<Mark>) {
+        require(snapshot(plan.first().item) == plan) { "确认后内容已变化，未删除" }
+        for ((item,key) in plan.asReversed()) {
+            val now = mark(item.file)
+            require(now.key == key && (now.item == item || item.folder && now.item.folder)) { "项目已被替换" }
+            Files.delete(item.file.toPath()) // a new child makes rmdir fail
+        }
+    }
+    fun delete(file: File) = deleteSnapshot(snapshot(mark(file).item))
 }

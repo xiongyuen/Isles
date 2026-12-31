@@ -311,15 +311,17 @@ class TrashTest {
                     list(if (hasCopy) """<D:response><D:href>/.isles-trash/$name</D:href><D:getcontentlength>8</D:getcontentlength></D:response>""" else "")
                 }
                 directory(true)
+                http.enqueue(MockResponse().setBody("12345678"))
                 val pending = trash.inspect().pending
                 assertEquals("photo.jpg",pending.single().name)
                 directory(true)
+                http.enqueue(MockResponse().setBody("12345678"))
                 http.enqueue(MockResponse().setHeader("Content-Length",8))
                 http.enqueue(MockResponse().setResponseCode(204))
                 assertEquals(1,trash.purgeUntracked(pending).count)
                 directory(false)
                 assertTrue(trash.inspect().empty)
-                val del = List(8) { http.takeRequest() }.single { it.method=="DELETE" }
+                val del = List(10) { http.takeRequest() }.single { it.method=="DELETE" }
                 assertEquals("/.isles-trash/$name",del.path)
             }
         }
@@ -399,6 +401,7 @@ class TrashTest {
                 val trash = SyncTrash(SyncBook(db),TrashPolicy(),{ side })
                 fun listing(contents: String) = http.enqueue(MockResponse().setResponseCode(207)
                     .setBody("""<D:multistatus xmlns:D="DAV:">$contents</D:multistatus>"""))
+                http.enqueue(MockResponse().setBody("copy"))
                 listing("")
                 http.enqueue(MockResponse().setResponseCode(201))
                 http.enqueue(MockResponse().setResponseCode(201))
@@ -406,10 +409,11 @@ class TrashTest {
                 trash.commit(trash.stage(false,entry,"doc",TrashKind.DELETED))
                 val stored = trash.items().single().storedName
                 listing("""<D:response><D:href>/.isles-trash/$stored</D:href><D:getcontentlength>4</D:getcontentlength></D:response>""")
+                http.enqueue(MockResponse().setBody("copy"))
                 http.enqueue(MockResponse().setHeader("Content-Length",4))
                 http.enqueue(MockResponse().setResponseCode(204))
                 assertEquals(1,trash.purge(trash.items()).count)
-                val req = List(6) { http.takeRequest() }.last()
+                val req = List(8) { http.takeRequest() }.last()
                 assertEquals("DELETE",req.method)
                 assertEquals("/.isles-trash/$stored",req.path)
             }

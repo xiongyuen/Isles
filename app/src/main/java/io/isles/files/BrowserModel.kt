@@ -53,7 +53,16 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
     var active by mutableIntStateOf(0)
         private set
     val current get() = panes[active]
-    var selected by mutableStateOf(emptySet<File>())
+    private var selection = emptyMap<File, Entry>()
+    private var paths by mutableStateOf(emptySet<File>())
+    var selected: Set<File>
+        get() = paths
+        set(value) {
+            val retained = selection.filterKeys { it in value }
+            selection = if (retained.size == value.size) retained else
+                retained + current.items.filter { it.file in value && it.file !in retained }.associateBy { it.file }
+            paths = value
+        }
     var clip by mutableStateOf<Clip?>(null)
     var dialog by mutableStateOf<Dialog?>(null)
     internal var work by mutableStateOf<Work?>(null)
@@ -115,6 +124,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
     private var connectingJob: Job? = null
     val previews = Channel<File>(Channel.UNLIMITED)
     var playback by mutableStateOf<Playback?>(null)
+    internal var gallery by mutableStateOf<Gallery?>(null)
     var recent by mutableStateOf(false)
     var recentRevision by mutableIntStateOf(0)
         private set
@@ -125,6 +135,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
     init {
         restoreConnections()
         viewModelScope.launch(Dispatchers.IO) {
+            clearStalePictures(app)
             val expiry = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
             previewDir.listFiles()?.filter { it.name.startsWith("open-") && it.lastModified() < expiry }
                 ?.forEach { it.deleteRecursively() }
@@ -293,9 +304,14 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
         Thread { snapshot.forEach { runCatching { it.close() } } }.start()
     }
 
-    fun open(entry: Entry, localOpen: (File) -> Unit) {
+    fun open(entry: Entry, localOpen: (File) -> Unit, siblings: List<Entry> = current.items) {
         val file = entry.file
         val volume = remote(file)
+        if (entry.isPhoto()) {
+            if (volume == null) history.remember(file)
+            gallery = Gallery(entry, siblings, volume, acrossFolders = recent || !current.search.isNullOrBlank())
+            return
+        }
         if (volume == null) {
             history.remember(file)
             return localOpen(file)
@@ -464,7 +480,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
         else -> false
     }
 
-    private fun selectedEntries() = current.items.filter { it.file in selected }.associateBy { it.file }
+    internal fun selectedEntries() = selection
 
     fun stage(move: Boolean) {
         if (selected.isEmpty() || (move && !editableSelection())) return
@@ -525,8 +541,8 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
             routes.joinToString("、") { it.title }
         }) { file, check ->
             val entry = requireNotNull(data.entries[file]) { "项目已变化，请重新选择" }
-            if (data.recent) storage.verifyRecent(entry)
             val src = remote(file)
+            if (src == null) storage.verifySelection(entry)
             val dst = remote(dest)
             when {
                 src == null && dst == null -> {
@@ -534,8 +550,8 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
                     if (data.move) history.relocate(file, target)
                 }
                 (src is SmbVolume && dst is SmbVolume) ||
-                    (src == null && dst is SmbVolume && dst.parallel(if (entry.folder) Long.MAX_VALUE else entry.size)) ||
-                    (data.move && ((src is SmbVolume && dst == null) || (src == null && dst is SmbVolume))) -> {
+                    (src == null && dst is SmbVolume) ||
+                    (data.move && src is SmbVolume && dst == null) -> {
                     require(file.name !in known) { "目标中已有同名项目，未覆盖" }
                     SmbOperations(storage, check).paste(entry, src as? SmbVolume, dest, dst as? SmbVolume, data.move,
                         published = { copy -> reuseThumbnail(entry, copy) }) { p ->
@@ -545,7 +561,7 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
                     if (data.move && src == null) history.relocate(file, null)
                 }
                 data.move || (src != null && dst != null) -> error("此连接不支持这项操作")
-                src != null -> src.download(file, storage, dest, check)
+                src != null -> src.download(entry, storage, dest, check)
                 dst != null -> {
                     require(file.name !in known) { "已有同名项目，未上传" }
                     dst.send(file, storage, dest, check)
@@ -554,22 +570,30 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun remove() {
-        if (!editableSelection()) return
-        val volume = remote(current.dir)
-        val entries = selectedEntries()
-        run("删除", topLevelSelection(selected)) { file, check ->
-            when (volume) {
-                null -> storage.delete(file)
-                is SmbVolume -> SmbOperations(storage, check).delete(volume, entries.getValue(file))
-                else -> error("此连接不支持删除")
+    internal data class DeletePlan(val local: List<LocalFiles.Mark> = emptyList(), val remote: List<Entry> = emptyList())
+
+    internal suspend fun prepareDelete(files: List<File>, entries: Map<File,Entry>, smb: SmbVolume?) =
+        withContext(Dispatchers.IO) {
+            files.associateWith { file ->
+                val item = entries.getValue(file)
+                if (smb == null) DeletePlan(local = storage.snapshot(item))
+                else DeletePlan(remote = SmbOperations(storage) { ensureActive() }.snapshot(item, smb))
             }
+        }
+
+    internal fun remove(files: List<File>, entries: Map<File,Entry>, smb: SmbVolume?,
+                        frozen: Map<File,DeletePlan>) {
+        if (!editableSelection() || smb !== remote(current.dir)) return
+        run("删除",files) { file,check ->
+            if (smb == null) storage.deleteSnapshot(frozen.getValue(file).local)
+            else SmbOperations(storage,check).delete(smb,entries.getValue(file),frozen.getValue(file).remote)
         }
     }
 
     fun save(kind: Dialog, name: String) {
         val dir = current.dir
         val old = selected.singleOrNull()
+        val original = selectedEntries()[old]
         val volume = remote(dir)
         if (volume is SmbVolume) {
             when (kind) {
@@ -588,7 +612,10 @@ class BrowserModel(app: Application) : AndroidViewModel(app) {
         }
         if (volume != null) return
         if (kind == Dialog.RENAME && old != null) {
-            if (name != old.name) run("重命名", listOf(old)) { file, _ -> storage.transfer(file, requireNotNull(file.parentFile), true, name) }
+            if (name != old.name && original != null) run("重命名", listOf(old)) { file, _ ->
+                storage.verifySelection(original)
+                storage.transfer(file, requireNotNull(file.parentFile), true, name)
+            }
         } else if (kind == Dialog.FILE || kind == Dialog.FOLDER) {
             run("新建", listOf(File(dir, name))) { _, _ -> storage.create(dir, name, kind == Dialog.FOLDER) }
         }

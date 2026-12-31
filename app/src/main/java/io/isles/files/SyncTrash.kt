@@ -101,13 +101,68 @@ data class TrashCheck(val bins: List<BinCheck>, val removed: Int) {
 private val generatedName = Regex("""[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-(?!\.).+""")
 
 class SyncTrash(
-    book: SyncBook, val policy: TrashPolicy, private val folder: (Boolean) -> SyncFolder,
+    private val book: SyncBook, val policy: TrashPolicy, private val folder: (Boolean) -> SyncFolder,
     private val check: () -> Unit = {}, private val now: () -> Long = System::currentTimeMillis,
     private val otherClaims: () -> Set<String> = { emptySet() }
 ) {
     private val index = TrashIndex(book)
     private val ready = mutableSetOf<Boolean>()
     fun items() = index.items()
+
+    // Only exact, retired UUIDs issued by this task. Never glob hidden files or
+    // promote an unverified .part discovered during a directory scan.
+    data class Retired(val id: String, val origin: String, val stamp: Stamp, val hash: String)
+
+    private fun retiredFile(id: String, origin: String): Pair<SyncFolder, File>? {
+        require(UUID.fromString(id).toString() == id && origin.first() in "PS")
+        val path = origin.drop(1)
+        val state = book.load(path)
+        if (state["part"] == id || state["swap"] != null) return null
+        val side = folder(origin.first() == 'P')
+        val parts = path.split('/').map { validSegment(it) }
+        val parent = parts.dropLast(1).fold(side.base) { dir, name ->
+            val child = side.list(dir).singleOrNull { it.name == name } ?: return null
+            require(child.folder && !child.reparse)
+            child.file
+        }
+        val file = side.list(parent).singleOrNull { it.name == ".isles-$id.part" } ?: return null
+        require(!file.folder && !file.reparse && file.file == File(parent, file.name))
+        return side to file.file
+    }
+
+    fun retired(): List<Retired> {
+        val records = book.load("/retired")
+        return records.stringPropertyNames().mapNotNull { id ->
+            check()
+            val origin = records.getProperty(id)
+            val (side, file) = retiredFile(id, origin) ?: return@mapNotNull null
+            val stamp = side.stat(file) ?: return@mapNotNull null
+            Retired(id, origin, stamp, side.digest(file, stamp.size, check))
+        }
+    }
+
+    fun purgeRetired(selected: List<Retired>): PurgeResult {
+        val records = book.load("/retired")
+        var count = 0
+        var freed = 0L
+        val errors = mutableListOf<String>()
+        for (copy in selected) {
+            check()
+            if (records[copy.id] != copy.origin) continue
+            val (side, file) = retiredFile(copy.id, copy.origin) ?: continue
+            val stamp = copy.stamp
+            if (side.stat(file) != stamp || side.digest(file, stamp.size, check) != copy.hash) {
+                errors.add("断点已变化，已保留")
+                continue
+            }
+            side.eraseOne(Entry(file, false, stamp.size, stamp.modified))
+            records.remove(copy.id)
+            book.save("/retired", records)
+            count++
+            freed += stamp.size
+        }
+        return PurgeResult(count, freed, errors)
+    }
 
     private fun bin(phone: Boolean, create: Boolean): File {
         val side = folder(phone)
@@ -124,7 +179,8 @@ class SyncTrash(
     }
 
     private data class Tree(val entries: List<Entry>, val bytes: Long, val signature: String)
-    private fun tree(side: SyncFolder, root: Entry): Tree {
+    private fun tree(side: SyncFolder, root: Entry, strong: Boolean = true,
+                     expected: Map<File,String>? = null): Tree {
         val entries = mutableListOf<Entry>()
         var size = 0L
         val digest = MessageDigest.getInstance("SHA-256")
@@ -137,7 +193,7 @@ class SyncTrash(
             val path = item.file.relativeTo(root.file).invariantSeparatorsPath
             if (item.folder) {
                 digest.update("D$path\n".toByteArray())
-                for (child in side.list(item.file).sortedBy { it.name }) {
+                for (child in side.list(item.file, requireSelf = true).sortedBy { it.name }) {
                     require(child.file.parentFile == item.file)
                     validSegment(child.name)
                     visit(child, depth + 1)
@@ -145,11 +201,16 @@ class SyncTrash(
             } else {
                 require(item.size >= 0) { "无法核对文件大小" }
                 size = Math.addExact(size, item.size)
+                if (strong) {
+                    val content = side.digest(item.file, item.size, check)
+                    require(expected == null || expected[item.file] == content) { "文件内容已变化，已停止" }
+                    digest.update(content.toByteArray())
+                }
                 digest.update("F${item.size}:${item.modified}:$path\n".toByteArray())
             }
         }
         visit(root, 0)
-        return Tree(entries, size, java.util.Base64.getEncoder().encodeToString(digest.digest()))
+        return Tree(entries, size, (if (strong) "v2:" else "") + digest.finishHash())
     }
 
     private fun erase(side: SyncFolder, tree: Tree) {
@@ -159,19 +220,20 @@ class SyncTrash(
         }
     }
 
-    fun permanent(phone: Boolean, item: Entry, verified: Set<Entry>) {
+    fun permanent(phone: Boolean, item: Entry, verified: Set<Entry>, expected: Map<File,String>? = null) {
         val side = folder(phone)
-        val snapshot = tree(side, item)
+        val snapshot = tree(side, item, expected = expected)
         require(snapshot.entries.toSet() == verified) { "删除前目录内容已变化，已停止" }
         erase(side, snapshot)
     }
 
     // Keep a protected receipt until the replacement file has been published.
-    fun stage(phone: Boolean, item: Entry, path: String, kind: TrashKind, verified: Set<Entry>? = null): TrashItem {
+    fun stage(phone: Boolean, item: Entry, path: String, kind: TrashKind, verified: Set<Entry>? = null,
+              id: String = UUID.randomUUID().toString(), expected: Map<File,String>? = null): TrashItem {
         val side = folder(phone)
-        val snapshot = tree(side, item)
+        val snapshot = tree(side, item, expected = expected)
         require(verified == null || snapshot.entries.toSet() == verified) { "移入回收站前目录内容已变化，已停止" }
-        val receipt = TrashItem(UUID.randomUUID().toString(), path, phone, kind, now(), snapshot.bytes,
+        val receipt = TrashItem(id, path, phone, kind, now(), snapshot.bytes,
             item.folder, item.modified, snapshot.signature, false)
         val target = File(bin(phone, true), receipt.storedName)
         check()
@@ -284,7 +346,7 @@ class SyncTrash(
                 for (entry in byName.values) {
                     check()
                     try {
-                        val tree = tree(side, entry)
+                        val tree = tree(side, entry, strong = entry.name !in own && candidate(entry, claimed))
                         total = Math.addExact(total, tree.bytes)
                         if (entry.name in own) continue
                         if (candidate(entry, claimed) && tree.entries.none { it.name.equals(BIN, true) }) {
@@ -376,6 +438,10 @@ class SyncTrash(
                     val item = entries[record.storedName]
                     if (item == null) {
                         if (side.absent(File(root, record.storedName), record.folder)) index.remove(record)
+                        continue
+                    }
+                    if (!record.signature.startsWith("v2:")) {
+                        failures.add("旧版副本缺少内容校验，已保留，可恢复后自行处理")
                         continue
                     }
                     val snapshot = tree(side, item)

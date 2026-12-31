@@ -53,10 +53,10 @@ internal class MeshPolicy(
 
 // Resolve on Android so Private DNS is respected. The endpoint key follows each
 // resolved address, even when another entry fails DNS resolution.
-internal fun MeshConfig.resolvedTargets(): Map<String,String> {
+internal fun MeshConfig.resolvedTargets(lookup: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }): Map<String,String> {
     val result = linkedMapOf<String,String>()
     for (url in entries) {
-        val ips = try { InetAddress.getAllByName(url.host).toList() } catch (_: UnknownHostException) { emptyList() }
+        val ips = try { lookup(url.host) } catch (_: UnknownHostException) { emptyList() }
         val key = policy.pins[url.toString()].orEmpty()
         for (addr in ips.filterNot { it.isAnyLocalAddress || it.isMulticastAddress || it.isLinkLocalAddress }.take(6)) {
             val host = if (addr is Inet6Address) "[" + addr.hostAddress + "]" else addr.hostAddress
@@ -65,6 +65,8 @@ internal fun MeshConfig.resolvedTargets(): Map<String,String> {
             if (previous != null && previous != key) throw MeshFailure("同一入口绑定了不同公钥，请检查节点配置")
         }
     }
+    if (policy.pins.isNotEmpty() && result.values.none { it.isNotEmpty() })
+        throw MeshFailure("无法解析已绑定公钥的入口，已停止组网")
     if (result.isEmpty()) throw MeshFailure("无法解析 EasyTier 入口，请检查域名和手机网络")
     return result
 }

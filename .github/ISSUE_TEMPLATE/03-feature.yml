@@ -1,0 +1,24 @@
+name: 功能建议
+description: 说说希望增加的功能或想简化的操作
+title: "[建议] "
+body:
+  - type: markdown
+    attributes:
+      value: 反馈会公开显示。举例请使用虚构的文件名，不要提供私人资料和连接配置。
+  - type: textarea
+    id: need
+    attributes:
+      label: 想完成什么？现在遇到什么困难？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望双屿文件怎样处理？
+      description: 可以举例说明从哪个页面进入、怎样操作、最后看到什么结果。
+    validations:
+      required: true
+  - type: textarea
+    id: alternative
+    attributes:
+      label: 目前的替代办法或补充说明

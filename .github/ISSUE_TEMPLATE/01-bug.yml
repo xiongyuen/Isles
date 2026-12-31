@@ -1,0 +1,64 @@
+name: 故障反馈
+description: 报告闪退、同步异常、文件操作失败或显示问题
+title: "[故障] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里的内容公开可见。请用虚构的文件名和地址描述问题。
+        如果出现误删或覆盖，请先暂停相关同步任务，保留现有文件和回收站副本，勿在原始数据上重试。
+  - type: input
+    id: version
+    attributes:
+      label: 双屿文件版本
+      placeholder: 例如 0.7.3 或编译使用的提交编号
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: 运行环境
+      description: 填写 Android 版本和手机型号。涉及远端时，可补充服务器系统和协议。
+      placeholder: Android 15，Windows 11，SMB
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及功能
+      multiple: true
+      options:
+        - 本地浏览与最近文件
+        - SMB
+        - WebDAV
+        - 同步、续传与回收站
+        - 缩略图和看图
+        - 视频播放
+        - EasyTier 异地组网
+        - Windows 视频助手
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 出现问题前做了什么？
+      description: 按操作顺序描述。同步问题请写明方向、删除策略、在哪一端进行了什么操作。
+      placeholder: |
+        1. 用临时目录 A 和 B 建立同步
+        2. 在 A 中新建一个测试文件
+        3. …
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 预期结果和实际情况
+      description: 可附脱敏后的报错文字。请勿上传原始配置、完整日志、个人照片或真实业务文件。
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 发布前检查
+      options:
+        - label: 已检查文字和附件，移除了账号、密钥、地址、设备名、真实路径和其他私人资料。
+          required: true

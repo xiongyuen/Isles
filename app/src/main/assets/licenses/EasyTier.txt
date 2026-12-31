@@ -7,7 +7,9 @@ golang.org/x/sys, google.golang.org/protobuf and go-toml/v2 (MIT).
 Source and build information
 https://github.com/EasyTier/EasyTier/tree/v2.7.2/easytier-go
 https://github.com/EasyTier/EasyTier/tree/469614084533781d4352668042a31594718f604a
-The corresponding Isles source package contains the bridge in mesh/,
-the upstream source archive and build instructions for replacing the core.
+The bridge is in mesh/. See README.md for instructions to rebuild the
+bridge or replace the core. Corresponding upstream archives are available at
+https://codeload.github.com/EasyTier/EasyTier/zip/refs/tags/v2.7.2
+https://codeload.github.com/EasyTier/EasyTier/zip/469614084533781d4352668042a31594718f604a
 The executable runs as a private child of the Android app. No part of the
 EasyTier Android GUI or Magisk module is installed.

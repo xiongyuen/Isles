@@ -33,6 +33,9 @@ object SyncSchedule {
     }
     private fun options(plan: SyncPlan) = workDataOf("plan" to plan.id)
 
+    @Volatile var running: String? = null
+        internal set
+
     fun enqueue(context: Context, plan: SyncPlan, manual: Boolean = false) {
         if (plan.paused) return
         val conditions = Constraints.Builder()
@@ -42,12 +45,14 @@ object SyncSchedule {
             .setInputData(workDataOf("plan" to plan.id, "manual" to manual))
             .setConstraints(conditions)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
-        WorkManager.getInstance(context).enqueueUniqueWork("run/"+plan.id, ExistingWorkPolicy.KEEP, request)
+        val name = (if (manual) "manual/" else "run/") + plan.id
+        val policy = if (manual) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+        WorkManager.getInstance(context).enqueueUniqueWork(name, policy, request)
     }
 
     fun stop(context: Context, id: String) {
         val wm = WorkManager.getInstance(context)
-        for (key in listOf("run/", "period/", "signal/")) wm.cancelUniqueWork(key + id)
+        for (key in listOf("run/", "manual/", "period/", "signal/")) wm.cancelUniqueWork(key + id)
     }
 
     fun configure(context: Context, plan: SyncPlan) {
@@ -104,7 +109,10 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
     }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        serial.withLock { runTask() }
+        serial.withLock {
+            SyncSchedule.running = inputData.getString("plan")
+            try { runTask() } finally { SyncSchedule.running = null }
+        }
     }
 
     private suspend fun runTask(): Result {
@@ -119,11 +127,11 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         var foreground = false
         val begin = SystemClock.elapsedRealtime()
         var measuring = ""
-        val networkRevision = MeshNetwork.revision
+        var routeUnchanged: () -> Boolean = { true }
         var startedAt = begin
         fun checkState() {
             job.ensureActive()
-            if (networkRevision != MeshNetwork.revision) throw IOException("组网设置已更改，请重新同步")
+            if (!routeUnchanged()) throw IOException("组网设置已更改，请重新同步")
             if (isStopped) throw CancellationException()
             val now = SystemClock.elapsedRealtime()
             if (now - lastCheck >= 800 || lastCheck == 0L) {
@@ -146,7 +154,9 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 catch (e: IllegalStateException) { /* Continue under the normal WorkManager time budget. */ }
             }
             store.update(key, "正在连接…")
-            val result = store.connect(plan).use { v ->
+            val login = store.login(plan)
+            routeUnchanged = MeshNetwork.watchRoute(login.serverHost())
+            val result = login.connect().use { v ->
                 val base = if (plan.remote.isEmpty()) v.root else File(v.root, plan.remote)
                 require(base.normalize() == base && v.owns(base))
                 val engine = SyncEngine(SyncFolder(local),SyncFolder(base,v),plan.mode,store.book(key),::checkState,
@@ -215,7 +225,7 @@ internal suspend fun <T> withTaskTrash(context: Context, plan: SyncPlan, action:
         SyncWorker.serial.withLock {
             val store = SyncStore(context)
             val job = kotlin.coroutines.coroutineContext
-            val networkRevision = MeshNetwork.revision
+            var routeUnchanged: () -> Boolean = { true }
             var remote: NetworkVolume? = null
             val server by lazy {
                 if (plan.wifi) {
@@ -224,7 +234,9 @@ internal suspend fun <T> withTaskTrash(context: Context, plan: SyncPlan, action:
                         "请连接 Wi-Fi 后操作服务器回收站"
                     }
                 }
-                val v = store.connect(plan)
+                val login = store.login(plan)
+                routeUnchanged = MeshNetwork.watchRoute(login.serverHost())
+                val v = login.connect()
                 remote = v
                 val root = if (plan.remote.isEmpty()) v.root else File(v.root, plan.remote)
                 require(root.normalize() == root && v.owns(root))
@@ -238,7 +250,7 @@ internal suspend fun <T> withTaskTrash(context: Context, plan: SyncPlan, action:
             var lastCheck = 0L
             fun active() {
                 job.ensureActive()
-                require(networkRevision == MeshNetwork.revision) { "组网设置已更改，请重新打开回收站" }
+                require(routeUnchanged()) { "组网设置已更改，请重新打开回收站" }
                 val now = SystemClock.elapsedRealtime()
                 if (lastCheck == 0L || now - lastCheck >= 500L) {
                     require(store.find(plan.id) == plan) { "任务已变化，请重新打开" }
