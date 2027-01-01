@@ -1,0 +1,14 @@
+.gradle/
+.kotlin/
+.tools/
+.idea/
+*.iml
+local.properties
+**/build/
+*.jks
+*.keystore
+.tools/
+.gradle/
+.kotlin/
+**/build/
+mesh/upstream/
